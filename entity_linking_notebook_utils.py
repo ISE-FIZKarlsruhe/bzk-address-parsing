@@ -7,7 +7,6 @@ needs lives here instead. Functions take their dependencies (searchers,
 dataframes, outcomes...) as explicit arguments rather than reading notebook
 globals.
 """
-import fnmatch
 import json
 import logging
 import pprint
@@ -997,11 +996,13 @@ def _percent_and_count(total: int, keep_count:bool=True) -> Callable[[float], st
 
 def plot_linking_status_pie(
         counts: pd.Series, title: str, ax=None, keep_count:bool=True, slice_labels:bool=True) -> None:
-    ax = counts.plot(
+    plot_kargs = dict(
         kind='pie', title=title, autopct=_percent_and_count(counts.sum(), keep_count=keep_count), ylabel='', ax=ax,
-        figsize=None if ax is not None else (6, 6), colors=_link_status_colors(counts.index),
-        labels=None if slice_labels else [''] * len(counts),
+        figsize=None if ax is not None else (6, 6), colors=_link_status_colors(counts.index)
     )
+    if not slice_labels:
+        plot_kargs["labels"] = [''] * len(counts)
+    ax = counts.plot(**plot_kargs)
     ax.figure.tight_layout()
 
 def confidence_interval(
@@ -1087,37 +1088,15 @@ def plot_linking_status_pies(counts: dict[str, pd.Series], title: str, keep_coun
     fig.tight_layout(rect=(0, 0.06, 1, 1))
 
 
-# Human readable names for the classification of a linked entity (geonames
-# "feature_class.feature_code", the wikidata class IRI, or the classification
-# of the entities synthesized by the pipeline), as fnmatch wildcard patterns.
-# Patterns are tried in order and the first match wins, so finer names come
-# before the broader patterns they overlap with (P.PPLX before P.PPL*).
-# Consistent with the possible_entity_types of build_geonames_db and
-# build_geonames_db.WIKIDATA_TARGET_CLASSES. Listed coarsest to finest, which
-# is also the order of the pie slices.
-_CLASSIFICATION_NAME_PATTERNS = {
-    "Country": ["A.PCL*", "A.TERR", "A.LTER", "A.ZN", "A.PRSH"],
-    "State": ["A.ADM1", "A.ADM1H", "A.ADMD", "A.ADMDH"],
-    "Region": ["L.RGN*", "H.STM*", "H.LK*", "H.RSV", "*/Q82794", "REGIONAL_TERM"],
-    "District": ["A.ADM[2-5]", "A.ADM[2-5]H"],
-    "Neighborhood": ["P.PPLX", "*/Q253019", "*/Q123705"],
-    "City": ["P.PPL*", "*/Q486972", "*/Q262166"],
-}
-_CAMP_CLASSIFICATION_NAME = "Camp"
-_OTHER_CLASSIFICATION_NAME = "Other"
-_UNKNOWN_CLASSIFICATION_NAME = "No classification"
-_CLASSIFICATION_NAME_ORDER = [
-    *_CLASSIFICATION_NAME_PATTERNS, _CAMP_CLASSIFICATION_NAME, _OTHER_CLASSIFICATION_NAME, _UNKNOWN_CLASSIFICATION_NAME]
-
-
-def classification_name(classification: Optional[str]) -> str:
-    """Human readable name of an entity classification, see _CLASSIFICATION_NAME_PATTERNS."""
-    if classification is None:
-        return _UNKNOWN_CLASSIFICATION_NAME
-    for name, patterns in _CLASSIFICATION_NAME_PATTERNS.items():
-        if any(fnmatch.fnmatchcase(classification, pattern) for pattern in patterns):
-            return name
-    return _OTHER_CLASSIFICATION_NAME
+# Human readable names for the classification of a linked entity, defined in
+# entity_linking, which also uses them for the statistics of linking runs.
+# Listed coarsest to finest, which is also the order of the pie slices.
+_CLASSIFICATION_NAME_PATTERNS = entity_linking.CLASSIFICATION_NAME_PATTERNS
+_CAMP_CLASSIFICATION_NAME = entity_linking.CAMP_CLASSIFICATION_NAME
+_OTHER_CLASSIFICATION_NAME = entity_linking.OTHER_CLASSIFICATION_NAME
+_UNKNOWN_CLASSIFICATION_NAME = entity_linking.UNKNOWN_CLASSIFICATION_NAME
+_CLASSIFICATION_NAME_ORDER = entity_linking.CLASSIFICATION_NAME_ORDER
+classification_name = entity_linking.classification_name
 
 
 def print_classification_names() -> None:
@@ -1133,19 +1112,12 @@ def print_classification_names() -> None:
 def entity_classifications(connection, iris: list[str]) -> dict[str, Optional[str]]:
     """
     Classification of each of the given (normalized) IRIs in the GeoDB, keyed
-    by normalized IRI. Entities synthesized by the pipeline (regional terms)
-    are not in the GeoDB, and get the classification they are given there.
+    by normalized IRI, see entity_linking.describe_entities.
     """
-    iris = {normalize_iri(iri) for iri in iris if iri is not None}
-    classifications = {
-        iri: "REGIONAL_TERM" for iri in iris if iri.startswith(geo_db_search.REGIONAL_TERM_IRI_PREFIX)}
-    # The GeoDB does not store IRIs normalized (wikidata ones are http://)
-    lookup_iris = [variant for iri in iris for variant in (iri, "http://" + iri.removeprefix("https://"))]
-    rows = connection.execute(
-        "SELECT iri, classification FROM geo_db.geographical_entities WHERE iri IN (SELECT unnest(?))",
-        [lookup_iris]).fetchall()
-    classifications.update({normalize_iri(iri): classification for iri, classification in rows})
-    return classifications
+    return {
+        iri: description.classification
+        for iri, description in entity_linking.describe_entities(connection, iris).items()
+    }
 
 
 def partial_link_classification_counts(

@@ -1750,6 +1750,20 @@ def _normalize_iri(iri: str) -> str:
     return iri.rstrip("/")
 
 
+def geo_db_iri(iri: str) -> str:
+    """
+    An iri in the form the geo duckdb stores it. The duckdb's own geonames
+    iris and the ones attached during parsing do not always agree on http vs
+    https, so the canonical https form is reconstructed for them (rather than
+    matching on geonames_id, which -- unlike iri -- is not a primary/unique
+    key and would force a full table scan).
+    """
+    geonames_match = _GEONAMES_IRI_REGEX.match(iri)
+    if geonames_match is not None:
+        return f"https://sws.geonames.org/{geonames_match.group(1)}"
+    return _normalize_iri(iri)
+
+
 SEARCHABLE_ENTITY_TYPES = [
     GeographicalEntityType.Country,
     GeographicalEntityType.State,
@@ -2125,6 +2139,16 @@ class GeoDBSearch(LinkingStep):
 
             yield matched_name
 
+    def entity_by_iri(self, iri : str) -> Optional[GeographicalEntity]:
+        """
+        The geo duckdb entity of an iri linked without searching for it (e.g.
+        pre-linked during parsing, or a camp/ghetto matched by reference),
+        looked up and cached like a pre-linked one (see _retrieve_pre_linked);
+        None if it is not in the geo duckdb.
+        """
+        geographical_name = self._retrieve_pre_linked(iri)
+        return geographical_name.entity if geographical_name is not None else None
+
     def _retrieve_pre_linked(self, iri : str) -> Optional[GeographicalName]:
         """
         Resolves an entity already known by iri (attached during address
@@ -2153,16 +2177,7 @@ class GeoDBSearch(LinkingStep):
         and caches the result. Only called holding _pre_linked_lock.
         """
         self.logger.debug("Pre-linked iri %s is not in the cache; looking it up in the geo database", iri)
-        geonames_match = _GEONAMES_IRI_REGEX.match(iri)
-        if geonames_match is not None:
-            # The duckdb's own geonames iris and the ones attached during
-            # parsing do not always agree on http vs https; reconstruct the
-            # canonical https form the geo duckdb itself stores (rather than
-            # matching on geonames_id, which -- unlike iri -- is not a
-            # primary/unique key and would force a full table scan).
-            lookup_iri = f"https://sws.geonames.org/{geonames_match.group(1)}"
-        else:
-            lookup_iri = _normalize_iri(iri)
+        lookup_iri = geo_db_iri(iri)
         row = self.connection.execute(preferred_name_by_entity_iri_select("geo_db."), [lookup_iri]).fetchone()
         if row is None:
             self.logger.debug("Pre-linked iri %s (looked up as %s) not found in the geo database", iri, lookup_iri)

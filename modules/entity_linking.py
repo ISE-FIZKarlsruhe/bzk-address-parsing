@@ -44,6 +44,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field, replace
+import fnmatch
 from functools import partial
 from pathlib import Path
 import time
@@ -51,7 +52,7 @@ import logging.handlers
 import multiprocessing
 import os
 import pickle
-from typing import Callable, Iterable, Iterator, NamedTuple, Optional
+from typing import Callable, Iterable, Iterator, Mapping, NamedTuple, Optional
 
 import duckdb
 import pandas as pd
@@ -60,7 +61,7 @@ from tqdm.contrib.logging import tqdm_logging_redirect
 from modules import abbrev_list_expander
 from modules.address_tagging import tag_address
 from modules.camp_search import DEFAULT_CAMPS_REFERENCE_PATH, CampReferenceMatcher
-from modules.geo_db_search import FUZZY_DISTANCE_1_SEARCH_PHASE, PHONETIC_SEARCH_PHASE, REGIONAL_TERM_MATCHING_METHOD, _STOP_WORDS, _compiled_stop_words, GeoDBSearch, TantivySearchIndex, ascii_normalize, german_normalize
+from modules.geo_db_search import FUZZY_DISTANCE_1_SEARCH_PHASE, PHONETIC_SEARCH_PHASE, REGIONAL_TERM_IRI_PREFIX, REGIONAL_TERM_MATCHING_METHOD, SEARCHABLE_ENTITY_TYPES, _STOP_WORDS, _compiled_stop_words, GeoDBSearch, TantivySearchIndex, ascii_normalize, geo_db_iri, german_normalize
 from modules.geo_disambiguation import MISSED_WORD_ENTITY_WEIGHT, Disambiguator, deciding_factor, factor_of_label
 from modules.entity_linking_eval_metrics import normalize_iri
 from modules.pipeline.geographical_entity import GeographicalEntityType
@@ -97,7 +98,7 @@ PARENT_CHILD_MAX_DISTANCE_KM_BY_ADMIN_LEVEL = {
     2: 34,
     3: 14,
     4: 6,
-    5: 5,
+    5: 5
 }
 WEIGHTED_DISAMBIGUATION_FACTORS = {
     'phonetic_score': 2,
@@ -658,6 +659,9 @@ class LinkedEntityMetadata:
     raw_text: Optional[str] = None
     # Country name of the matched entity, when known.
     country: Optional[str] = None
+    # Classification of the matched entity in the geo duckdb (see
+    # classification_name), when known.
+    classification: Optional[str] = None
     # String-matching metadata produced by GeoDBSearch for this entity (empty
     # for camp/pre-linked matches, which do not go through it).
     matching: dict = field(default_factory=dict)
@@ -737,6 +741,7 @@ def _linked_entities_metadata(
                 if entity.linked_to.geographical_name.entity.country is not None
                 else None
             ),
+            classification=entity.linked_to.geographical_name.entity.classification,
             matching=_matching_metadata(entity.linked_to),
             disambiguation_scores={criterion: score.score for criterion, score in entity.scores.items()},
             search_candidate_count=search_candidate_counts.get(entity.entity_type.name),
@@ -744,6 +749,20 @@ def _linked_entities_metadata(
         for entity in linked_address.entities
     )
 
+
+def _unsearched_entity_metadata(entity_type: str, iri: str, geo_db_searcher: GeoDBSearch) -> LinkedEntityMetadata:
+    """
+    Metadata of an entity linked without searching for it (pre-linked during
+    parsing, or a camp/ghetto match), with its country and classification
+    looked up in the geo duckdb, when there.
+    """
+    entity = geo_db_searcher.entity_by_iri(iri)
+    return LinkedEntityMetadata(
+        entity_type=entity_type,
+        iri=iri,
+        country=entity.country.country_name if entity is not None and entity.country is not None else None,
+        classification=entity.classification if entity is not None else None,
+    )
 
 
 def link_field(
@@ -826,7 +845,7 @@ def _link_field(
             iri=iri, entity_type=entity_type, tags=(),
             search_status=SearchStatus.PRE_LINKED_DURING_PARSING,
             disambiguation_status=DisambiguationStatus.NOT_APPLICABLE,
-            linked_entities=(LinkedEntityMetadata(entity_type=entity_type, iri=iri),),
+            linked_entities=(_unsearched_entity_metadata(entity_type, iri, geo_db_searcher),),
             total_time=_elapsed()
         ), address
 
@@ -872,7 +891,7 @@ def _link_field(
             iri=camp_match.iri, entity_type="Camp", tags=camp_tags,
             search_status=f"{SearchStatus.CAMP_REFERENCE}",
             disambiguation_status=DisambiguationStatus.NOT_APPLICABLE,
-            linked_entities=(LinkedEntityMetadata(entity_type="Camp", iri=camp_match.iri),),
+            linked_entities=(_unsearched_entity_metadata("Camp", camp_match.iri, geo_db_searcher),),
             total_time=_elapsed()
         ), address
     
@@ -1000,6 +1019,15 @@ def apply_outcome_to_row(row: dict, prefix: str, outcome: LinkingOutcome) -> dic
         f"{prefix}.search_status": outcome.search_status,
         f"{prefix}.disambiguation_status": outcome.disambiguation_status,
     }
+    if outcome.iri is not None:
+        # Of the entity the address is linked to (also when that is the
+        # common parent of tied candidates, see Disambiguator._link_to_common_parent),
+        # which address_stats reads; written even when unknown, so that it
+        # can tell rows of older versions, which lack them.
+        linked_entity = next(
+            (metadata for metadata in outcome.linked_entities if metadata.iri == outcome.iri), None)
+        updates[f"{prefix}.classification"] = linked_entity.classification if linked_entity is not None else None
+        updates[f"{prefix}.country"] = linked_entity.country if linked_entity is not None else None
     if outcome.ambiguous_iris is not None:
         updates[f"{prefix}.ambiguous_iris"] = outcome.ambiguous_iris
     if outcome.possible_links_count is not None:
@@ -1019,6 +1047,8 @@ def apply_outcome_to_row(row: dict, prefix: str, outcome: LinkingOutcome) -> dic
         updates[f"{entity_prefix}.iri"] = entity_metadata.iri
         if entity_metadata.country is not None:
             updates[f"{entity_prefix}.country"] = entity_metadata.country
+        if entity_metadata.classification is not None:
+            updates[f"{entity_prefix}.classification"] = entity_metadata.classification
         for key, value in entity_metadata.matching.items():
             updates[f"{entity_prefix}.match_{key}"] = value
         for criterion, score in entity_metadata.disambiguation_scores.items():
@@ -1293,50 +1323,324 @@ class LinkingPool:
         self.close()
 
 
-class Stats:
+# Human readable names for the classification of a linked entity (geonames
+# "feature_class.feature_code", the wikidata class IRI, or the classification
+# of the entities synthesized by the pipeline), as fnmatch wildcard patterns.
+# Patterns are tried in order and the first match wins, so finer names come
+# before the broader patterns they overlap with (P.PPLX before P.PPL*).
+# Consistent with the possible_entity_types of build_geonames_db and
+# build_geonames_db.WIKIDATA_TARGET_CLASSES. Listed coarsest to finest.
+CLASSIFICATION_NAME_PATTERNS = {
+    "Country": ["A.PCL*", "A.TERR", "A.LTER", "A.ZN", "A.PRSH"],
+    "State": ["A.ADM1", "A.ADM1H", "A.ADMD", "A.ADMDH"],
+    "Region": ["L.RGN*", "H.STM*", "H.LK*", "H.RSV", "*/Q82794", "REGIONAL_TERM"],
+    "District": ["A.ADM[2-5]", "A.ADM[2-5]H"],
+    "Neighborhood": ["P.PPLX", "*/Q253019", "*/Q123705"],
+    "City": ["P.PPL*", "*/Q486972", "*/Q262166"],
+}
+CAMP_CLASSIFICATION_NAME = "Camp"
+OTHER_CLASSIFICATION_NAME = "Other"
+UNKNOWN_CLASSIFICATION_NAME = "No classification"
+CLASSIFICATION_NAME_ORDER = [
+    *CLASSIFICATION_NAME_PATTERNS, CAMP_CLASSIFICATION_NAME, OTHER_CLASSIFICATION_NAME, UNKNOWN_CLASSIFICATION_NAME]
+# Classification of the regional term entities synthesized by GeoDBSearch
+# (see geo_db_search.build_regional_terms), which are not in the geo duckdb.
+REGIONAL_TERM_CLASSIFICATION = "REGIONAL_TERM"
+
+
+def classification_name(classification: Optional[str]) -> str:
+    """Human readable name of an entity classification, see CLASSIFICATION_NAME_PATTERNS."""
+    if classification is None:
+        return UNKNOWN_CLASSIFICATION_NAME
+    for name, patterns in CLASSIFICATION_NAME_PATTERNS.items():
+        if any(fnmatch.fnmatchcase(classification, pattern) for pattern in patterns):
+            return name
+    return OTHER_CLASSIFICATION_NAME
+
+
+class EntityDescription(NamedTuple):
+    """What address statistics (see linked_entity_stats) need of a linked entity."""
+    classification: Optional[str]
+    country: Optional[str]
+
+
+def describe_entities(connection, iris: Iterable[str]) -> dict[str, EntityDescription]:
+    """
+    Classification and country name of each of the given IRIs in the geo
+    duckdb, keyed by normalized IRI (see normalize_iri), looked up through
+    `connection` with geo_db attached (e.g. GeoDBSearch.connection). Entities
+    synthesized by the pipeline (regional terms) are not in the geo duckdb,
+    and get the classification they are given there; IRIs not in it get
+    neither.
+    """
+    iris = {normalize_iri(iri) for iri in iris if iri is not None}
+    descriptions = {iri: EntityDescription(None, None) for iri in iris}
+    lookup_iris = {
+        geo_db_iri(iri): iri for iri in iris if not iri.startswith(REGIONAL_TERM_IRI_PREFIX)}
+    for iri in iris - set(lookup_iris.values()):
+        descriptions[iri] = EntityDescription(REGIONAL_TERM_CLASSIFICATION, None)
+    if not lookup_iris:
+        return descriptions
+    # The country as geo_db.geographical_entities_with_countries gives it,
+    # without that view leaving out the entities with no country, and
+    # filtering on iri before joining (as preferred_name_by_entity_iri_select)
+    rows = connection.execute(
+        """
+        SELECT e.iri, e.classification, COALESCE(h.country_name, c.country_name)
+        FROM (
+            SELECT iri, classification, iso_country_code FROM geo_db.geographical_entities
+            WHERE iri IN (SELECT unnest(?))
+        ) e
+            LEFT JOIN geo_db.country_data c ON e.iso_country_code = c.iso_code
+            LEFT JOIN geo_db.historical_country_data h ON e.iri = h.iri
+        """,
+        [list(lookup_iris)]).fetchall()
+    for iri, classification, country in rows:
+        descriptions[lookup_iris[iri]] = EntityDescription(classification, country)
+    return descriptions
+
+
+# Entity types from finest to coarsest, the parsing-time hints with no
+# feature type of their own (Unknown, AboveCity) after the real types of
+# their hierarchy level.
+_PARSING_HINT_ENTITY_TYPES = (GeographicalEntityType.Unknown, GeographicalEntityType.AboveCity)
+_FINEST_FIRST_ENTITY_TYPES = sorted(
+    GeographicalEntityType,
+    key=lambda entity_type: (-entity_type.hierarchy_level, entity_type in _PARSING_HINT_ENTITY_TYPES))
+
+# Counted for what an output row of an older version of this module lacks
+# (see apply_outcome_to_row) and was not looked up (see iris_to_describe).
+NOT_IN_OUTPUT = "Not in output"
+# Counted for the country of an entity that has none (or is not in the geo duckdb)
+UNKNOWN_COUNTRY = "Unknown"
+
+# Stands for a value an output row lacks (see _linked_entity_in_row)
+_MISSING = object()
+
+
+class _LinkedEntityInRow(NamedTuple):
+    """What an output row holds about the entity one of its addresses is linked to."""
+    # normalized
+    iri: str
+    is_camp: bool
+    by_common_parent: bool
+    # The finest entity type whose "{prefix}.{type}.iri" is the address' iri;
+    # None for camps and common parents (see _link_to_common_parent), which
+    # no parsed entity is linked to.
+    entity_type_column: Optional[GeographicalEntityType]
+    # _MISSING when not in the row
+    classification: object
+    country: object
+
+    @property
+    def needs_classification(self) -> bool:
+        """Whether its human readable type is told by its classification (see linked_entity_stats)."""
+        return not self.is_camp and (
+            self.entity_type_column is None or self.entity_type_column in _PARSING_HINT_ENTITY_TYPES)
+
+    @property
+    def lacks_description(self) -> bool:
+        return self.country is _MISSING or (self.needs_classification and self.classification is _MISSING)
+
+
+def _linked_entity_in_row(row: dict, prefix: str) -> Optional[_LinkedEntityInRow]:
+    iri = _clean_optional_str(row.get(f"{prefix}.iri"))
+    if iri is None:
+        return None
+    iri = normalize_iri(iri)
+    is_camp = row.get(f"{prefix}.entity_type") == CAMP_CLASSIFICATION_NAME
+    by_common_parent = (
+        row.get(f"{prefix}.disambiguation_status") == DisambiguationStatus.DISAMBIGUATED_BY_COMMON_PARENT)
+    entity_type_column = None
+    if not (is_camp or by_common_parent):
+        entity_type_column = next(
+            (
+                entity_type for entity_type in _FINEST_FIRST_ENTITY_TYPES
+                if normalize_iri(_clean_optional_str(row.get(f"{prefix}.{entity_type.name}.iri"))) == iri
+            ),
+            None)
+    if f"{prefix}.classification" in row:
+        classification = row[f"{prefix}.classification"]
+        country = row.get(f"{prefix}.country")
+    else:
+        # Older versions wrote no classification, and the country only of
+        # entities linked through GeoDBSearch, which have one
+        classification = REGIONAL_TERM_CLASSIFICATION if iri.startswith(REGIONAL_TERM_IRI_PREFIX) else _MISSING
+        country = _MISSING
+        if entity_type_column is not None:
+            country = _clean_optional_str(row.get(f"{prefix}.{entity_type_column.name}.country")) or _MISSING
+        elif by_common_parent:
+            entity_type = row.get(f"{prefix}.entity_type")
+            country = _clean_optional_str(row.get(f"{prefix}.{entity_type}.country")) or _MISSING
+    return _LinkedEntityInRow(iri, is_camp, by_common_parent, entity_type_column, classification, country)
+
+
+def _finest_parsed_entity_type(row: dict, prefix: str) -> Optional[GeographicalEntityType]:
+    """The type of the finest entity searched for (see parse_field_entities)."""
+    entity_types = [
+        entity.entity_type
+        for entity in parse_field_entities(row, prefix).entities
+        if entity.entity_type in SEARCHABLE_ENTITY_TYPES
+    ]
+    return min(entity_types, key=_FINEST_FIRST_ENTITY_TYPES.index, default=None)
+
+
+class LinkedEntityStats(NamedTuple):
+    """What address statistics (see Stats) record of an address linked to an entity, see linked_entity_stats."""
+    entity_type: str
+    country: str
+    # The type of the finest entity parsing found, when the address is not
+    # linked to it but to a coarser one
+    unlinked_finest_parsed_entity_type: Optional[str]
+
+
+def linked_entity_stats(
+    row: dict, prefix: str, descriptions: Optional[Mapping[str, EntityDescription]] = None
+) -> Optional[LinkedEntityStats]:
+    """
+    Of an address field of an output row linked to an entity (None otherwise):
+    - The human readable type of the entity it is linked to: the type of the
+      finest parsed entity linked to the same iri as the address. Camps are
+      "Camp", while the common parent of tied candidates (see
+      Disambiguator._link_to_common_parent), which no parsed entity is linked
+      to, and parsing-time hints with no type of their own (Unknown,
+      AboveCity) are named after their classification (see classification_name).
+    - The name of its country.
+    - The type of the finest entity searched for (see
+      parse_field_entities), when the address is not linked to it but to a
+      coarser one (e.g. to the country of an unmatched city, or the common
+      parent of tied ones); None for camps, matched as a whole.
+    What output rows of older versions of this module lack (see
+    apply_outcome_to_row) is taken from `descriptions` (see iris_to_describe
+    and describe_entities), or else counted as NOT_IN_OUTPUT.
+    """
+    linked = _linked_entity_in_row(row, prefix)
+    if linked is None:
+        return None
+    classification, country = linked.classification, linked.country
+    described = descriptions.get(linked.iri) if descriptions is not None else None
+    if described is not None:
+        if classification is _MISSING:
+            classification = described.classification
+        if country is _MISSING:
+            country = described.country
+    if linked.is_camp:
+        entity_type = CAMP_CLASSIFICATION_NAME
+    elif linked.needs_classification:
+        entity_type = NOT_IN_OUTPUT if classification is _MISSING else classification_name(classification)
+    else:
+        entity_type = linked.entity_type_column.name
+    unlinked_finest_parsed_entity_type = None
+    if not linked.is_camp:
+        finest_type = _finest_parsed_entity_type(row, prefix)
+        if (
+            finest_type is not None
+            and normalize_iri(_clean_optional_str(row.get(f"{prefix}.{finest_type.name}.iri"))) != linked.iri
+        ):
+            unlinked_finest_parsed_entity_type = finest_type.name
+    return LinkedEntityStats(
+        entity_type=entity_type,
+        country=NOT_IN_OUTPUT if country is _MISSING else (country or UNKNOWN_COUNTRY),
+        unlinked_finest_parsed_entity_type=unlinked_finest_parsed_entity_type,
+    )
+
+
+def _is_observed_address(row: dict, prefix: str) -> bool:
+    raw_addr = row.get(f"{prefix}.raw")
+    return raw_addr is not None and raw_addr != ""
+
+
+def iris_to_describe(row: dict) -> set[str]:
+    """
+    The (normalized) iris of the entities the address fields of an output row
+    are linked to, for which linked_entity_stats needs the descriptions (see
+    describe_entities) the row lacks, as do those of older versions of this
+    module (see apply_outcome_to_row).
+    """
+    iris = set()
+    for prefix in prefixes_in_row(row):
+        if not _is_observed_address(row, prefix):
+            continue
+        linked = _linked_entity_in_row(row, prefix)
+        if linked is not None and linked.lacks_description:
+            iris.add(linked.iri)
+    return iris
+
+
+def _address_status(row: dict, prefix: str) -> str:
+    if row.get(f"{prefix}.search_status") == SearchStatus.EXCEPTION:
+        return "exception"
+    if row.get(f"{prefix}.iri") is None:
+        if "location_unspecified" in (row.get(f"{prefix}.tags") or ()):
+            return "location_unspecified"
+        return "unlinked"
+    return "linked"
+
+
+class AddressStats:
+    """Counts over the addresses of one scope: every address field, or one of them (see Stats)."""
     def __init__(self):
-        self.status_counts = {
-            "location_unspecified" : 0,
-            "unlinked" : 0,
-            "linked" : 0,
-            "exception" : 0
-        }
-        self.search_status_counts = defaultdict(int)
-        self.disambiguation_status_counts = defaultdict(int)
-        self.tag_counts = defaultdict(int)
         self.observed_addresses = 0
+        self.status_counts = Counter({"location_unspecified": 0, "unlinked": 0, "linked": 0, "exception": 0})
+        self.search_status_counts = Counter()
+        self.disambiguation_status_counts = Counter()
+        self.tag_counts = Counter()
+        # Of the linked addresses, see linked_entity_stats
+        self.linked_entity_type_counts = Counter()
+        self.country_counts = Counter()
+        # Of the linked addresses not linked to their finest parsed entity:
+        # the type of the entity they are linked to, and "{finest parsed
+        # type} -> {linked type}"
+        self.coarser_linked_entity_type_counts = Counter()
+        self.coarser_link_counts = Counter()
 
-    def observe_row(self, row : dict):
-        for prefix in prefixes_in_row(row):
-            raw_addr = row[f"{prefix}.raw"]
-            if raw_addr is None or raw_addr == "":
-                continue
-            tags = row[f"{prefix}.tags"]
-            iri = row[f"{prefix}.iri"]
-            if row[f"{prefix}.search_status"] == SearchStatus.EXCEPTION:
-                status = "exception"
-            elif iri is None:
-                if "location_unspecified" in tags:
-                    status = "location_unspecified"
-                else:
-                    status = "unlinked"
-            else:
-                status = "linked"
-            self.status_counts[status] += 1
-            self.observed_addresses += 1
-            self.search_status_counts[ row[f"{prefix}.search_status"]] += 1
-            for tag in tags:
-                self.tag_counts[tag] += 1
-            self.disambiguation_status_counts[row[f"{prefix}.disambiguation_status"]] += 1
+    def observe(self, row: dict, prefix: str, linked: Optional[LinkedEntityStats]) -> None:
+        self.observed_addresses += 1
+        self.status_counts[_address_status(row, prefix)] += 1
+        self.search_status_counts[row.get(f"{prefix}.search_status")] += 1
+        self.disambiguation_status_counts[row.get(f"{prefix}.disambiguation_status")] += 1
+        self.tag_counts.update(row.get(f"{prefix}.tags") or ())
+        if linked is None:
+            return
+        self.linked_entity_type_counts[linked.entity_type] += 1
+        self.country_counts[linked.country] += 1
+        if linked.unlinked_finest_parsed_entity_type is not None:
+            self.coarser_linked_entity_type_counts[linked.entity_type] += 1
+            self.coarser_link_counts[f"{linked.unlinked_finest_parsed_entity_type} -> {linked.entity_type}"] += 1
 
-    def summary(self) -> str:
+    def counters(self) -> dict[str, Counter]:
+        return {name: value for name, value in vars(self).items() if isinstance(value, Counter)}
+
+    def merge(self, other: "AddressStats") -> None:
+        self.observed_addresses += other.observed_addresses
+        for name, counter in self.counters().items():
+            counter.update(getattr(other, name))
+
+    def to_dict(self) -> dict:
+        return {"observed_addresses": self.observed_addresses, **{
+            name: dict(sorted(counter.items(), key=lambda key_count: (-key_count[1], str(key_count[0]))))
+            for name, counter in self.counters().items()}}
+
+    def summary(self, max_rows: Optional[int] = None) -> str:
+        linked = self.status_counts["linked"]
+        coarser = self.coarser_linked_entity_type_counts.total()
         tables = [
-            self._format_table("Status", self.status_counts),
-            self._format_table("Search status", self.search_status_counts),
-            self._format_table("Disambiguation status", self.disambiguation_status_counts),
-            self._format_table("Tag", self.tag_counts),
+            _format_table("Status", self.status_counts, self.observed_addresses),
+            _format_table("Search status", self.search_status_counts, self.observed_addresses, max_rows),
+            _format_table("Disambiguation status", self.disambiguation_status_counts, self.observed_addresses),
+            _format_table("Tag", self.tag_counts, self.observed_addresses, max_rows),
+            _format_table("Linked entity type", self.linked_entity_type_counts, linked),
+            _format_table("Country", self.country_counts, linked, max_rows),
+            _format_table("Linked entity type, not the finest parsed", self.coarser_linked_entity_type_counts, coarser),
+            _format_table("Finest parsed -> linked entity type", self.coarser_link_counts, coarser, max_rows),
         ]
-        lines = [f"Observed addresses: {self.observed_addresses:,}", ""]
+        lines = [
+            f"Observed addresses: {self.observed_addresses:,}",
+            f"Linked addresses: {linked:,} (percentage of the entity type and country tables)",
+            f"Linked, but not to the finest parsed entity: {coarser:,}"
+            + (f" ({coarser / linked:.1%} of linked; percentage of the last two tables)" if linked else ""),
+            "",
+        ]
         for i in range(0, len(tables), 2):
             pair = tables[i:i + 2]
             widths = [max(len(line) for line in table) for table in pair]
@@ -1350,22 +1654,74 @@ class Stats:
             lines.append("")
         return "\n".join(lines).rstrip()
 
-    def _format_table(self, title: str, counts: dict) -> list[str]:
-        total = self.observed_addresses
-        rows = [
-            (str(key), f"{count:,}", f"{count / total:.1%}" if total else "-")
-            for key, count in sorted(counts.items(), key=lambda kv: -kv[1])
-        ]
-        key_width = max([len(title)] + [len(r[0]) for r in rows])
-        count_width = max([len("Count"), len("9,999,999")] + [len(r[1]) for r in rows])
-        pct_width = max([len("%"), len("100.0%")] + [len(r[2]) for r in rows])
-        header = f"{title:<{key_width}}  {'Count':>{count_width}}  {'%':>{pct_width}}"
-        lines = [header, "-" * len(header)]
-        for key, count, pct in rows:
-            lines.append(f"{key:<{key_width}}  {count:>{count_width}}  {pct:>{pct_width}}")
-        return lines
+
+def _format_table(title: str, counts: Counter, total: int, max_rows: Optional[int] = None) -> list[str]:
+    """`counts` as a table, most common first, the rows past `max_rows` summed into one."""
+    # ties sorted by key, so that the order does not depend on the order rows were observed in
+    sorted_counts = sorted(counts.items(), key=lambda key_count: (-key_count[1], str(key_count[0])))
+    if max_rows is not None and len(sorted_counts) > max_rows:
+        rest = sorted_counts[max_rows - 1:]
+        sorted_counts = sorted_counts[:max_rows - 1] + [(f"({len(rest)} others)", sum(count for _, count in rest))]
+    rows = [
+        (str(key), f"{count:,}", f"{count / total:.1%}" if total else "-")
+        for key, count in sorted_counts
+    ]
+    key_width = max([len(title)] + [len(r[0]) for r in rows])
+    count_width = max([len("Count"), len("9,999,999")] + [len(r[1]) for r in rows])
+    pct_width = max([len("%"), len("100.0%")] + [len(r[2]) for r in rows])
+    header = f"{title:<{key_width}}  {'Count':>{count_width}}  {'%':>{pct_width}}"
+    lines = [header, "-" * len(header)]
+    for key, count, pct in rows:
+        lines.append(f"{key:<{key_width}}  {count:>{count_width}}  {pct:>{pct_width}}")
+    return lines
 
 
+class Stats:
+    """
+    Statistics of the addresses of output rows, over every address field and
+    for each of them (by BZKFieldName value), see AddressStats.
+    """
+    def __init__(self):
+        self.overall = AddressStats()
+        self.by_field: dict[str, AddressStats] = {}
+
+    def observe_row(self, row: dict, descriptions: Optional[Mapping[str, EntityDescription]] = None) -> None:
+        """
+        Observe every address field of an output row; `descriptions` of the
+        entities it is linked to complete what the row lacks (see
+        linked_entity_stats).
+        """
+        for prefix in prefixes_in_row(row):
+            if not _is_observed_address(row, prefix):
+                continue
+            linked = linked_entity_stats(row, prefix, descriptions)
+            field_stats = self.by_field.setdefault(FIELD_PREFIXES[prefix].value, AddressStats())
+            for address_stats in (self.overall, field_stats):
+                address_stats.observe(row, prefix, linked)
+
+    @property
+    def observed_addresses(self) -> int:
+        return self.overall.observed_addresses
+
+    def merge(self, other: "Stats") -> None:
+        self.overall.merge(other.overall)
+        for field_name, field_stats in other.by_field.items():
+            self.by_field.setdefault(field_name, AddressStats()).merge(field_stats)
+
+    def to_dict(self) -> dict:
+        return {
+            "overall": self.overall.to_dict(),
+            "by_field": {field_name: self.by_field[field_name].to_dict() for field_name in sorted(self.by_field)},
+        }
+
+    def summary(self, by_field: bool = True, max_rows: Optional[int] = None) -> str:
+        sections = [self.overall.summary(max_rows)]
+        if by_field:
+            for field_name in sorted(self.by_field):
+                title = f"{field_name} ({self.by_field[field_name].observed_addresses:,} addresses)"
+                sections.append(f"{'=' * len(title)}\n{title}\n{'=' * len(title)}\n"
+                                + self.by_field[field_name].summary(max_rows))
+        return "\n\n".join(sections)
 
 
 # The log file main writes in its output directory
@@ -1373,6 +1729,12 @@ LOG_FILE_NAME = "entity_linking.log"
 
 # How often main logs the Stats summary of the rows linked so far
 DEFAULT_STATS_INTERVAL_SECONDS = 30
+# Rows of the longer tables (e.g. countries) in the summaries main logs: the
+# periodic ones only cover every address field together, the final one also
+# each of them. modules.entity_linking_stats summarizes an output directory
+# on its own, completing what output rows of older versions lack.
+PERIODIC_STATS_MAX_ROWS = 10
+FINAL_STATS_MAX_ROWS = 25
 
 
 def _row_key(row: dict) -> str:
@@ -1622,7 +1984,7 @@ def main(argv=None):
                     out_f.flush()
                     logger.info(
                         "Statistics so far (%d rows with exceptions this run):\n%s",
-                        exception_rows, stats.summary())
+                        exception_rows, stats.summary(by_field=False, max_rows=PERIODIC_STATS_MAX_ROWS))
                     last_stats_time = time.monotonic()
             if current_file is not None:
                 logger.info("Finished linking %s", current_file.path)
@@ -1631,7 +1993,9 @@ def main(argv=None):
             out_f.close()
         geo_db_searcher.finalize()
         disambiguator.close()
-        logger.info("Final statistics (%d rows with exceptions this run):\n%s", exception_rows, stats.summary())
+        logger.info(
+            "Final statistics (%d rows with exceptions this run):\n%s",
+            exception_rows, stats.summary(max_rows=FINAL_STATS_MAX_ROWS))
     if exception_rows:
         logger.warning("%d rows had exceptions; run again on the same output directory to retry them", exception_rows)
     logger.info("Entity linking complete")
