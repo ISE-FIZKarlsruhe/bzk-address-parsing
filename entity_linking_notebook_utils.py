@@ -7,6 +7,7 @@ needs lives here instead. Functions take their dependencies (searchers,
 dataframes, outcomes...) as explicit arguments rather than reading notebook
 globals.
 """
+import io
 import json
 import logging
 import pprint
@@ -37,7 +38,7 @@ from modules.regex_patterns import GLOBAL_REGEX_LIST, regex_parse
 from modules.utils import format_time
 from parse_with_llms import _rename_llm_output_columns, prepare_llm
 from parse_with_regex import PLACE_COLS_PREFIX, flatten_dict
-from IPython.display import Markdown, display
+from IPython.display import Image, Markdown, display
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +517,44 @@ def build_incorrect_or_missing_links_df(
     parsed_rows: list[dict],
     indexed_gt: pd.DataFrame,
 ) -> pd.DataFrame:
+    return _build_links_df(
+        addresses, outcomes, parsed_rows, indexed_gt,
+        keep=lambda status: status not in (LinkStatus.CORRECTLY_LINKED, LinkStatus.NOT_A_LOCATION),
+    )
+
+
+def build_correct_links_df(
+    addresses: pd.DataFrame,
+    outcomes: list[entity_linking.LinkingOutcome],
+    parsed_rows: list[dict],
+    indexed_gt: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Same as build_incorrect_or_missing_links_df but for the correctly linked addresses, where the
+    true and predicted iri always coincide and so are merged into a single "iri" column.
+    """
+    links = _build_links_df(
+        addresses, outcomes, parsed_rows, indexed_gt, keep=lambda status: status == LinkStatus.CORRECTLY_LINKED,
+    )
+    if links.empty:
+        return links
+    mismatched = links[links["true_iri"] != links["pred_iri"]]
+    assert mismatched.empty, (
+        f"{len(mismatched)} correctly linked addresses have a predicted iri different from the true one: "
+        f"{mismatched['address_id'].tolist()}"
+    )
+    links = links.drop(columns=["link_status", "pred_iri"]).rename(columns={"true_iri": "iri"})
+    return links
+
+
+def _build_links_df(
+    addresses: pd.DataFrame,
+    outcomes: list[entity_linking.LinkingOutcome],
+    parsed_rows: list[dict],
+    indexed_gt: pd.DataFrame,
+    keep: Callable[[str], bool],
+) -> pd.DataFrame:
+    """One row per address whose link status satisfies `keep`, comparing its true and predicted link."""
     incorrect_or_missing_links = []
     for row, outcome, parsed_row in zip(addresses.itertuples(), outcomes, parsed_rows):
         true_row = indexed_gt.loc[str(row.address_id)]
@@ -543,7 +582,7 @@ def build_incorrect_or_missing_links_df(
             )
         else:
             pred_raw_text = None
-        if status not in (LinkStatus.CORRECTLY_LINKED, LinkStatus.NOT_A_LOCATION):
+        if keep(status):
             record = dict(
                 address_id=row.address_id,
                 card_id=row.card_id,
@@ -995,7 +1034,14 @@ def _percent_and_count(total: int, keep_count:bool=True) -> Callable[[float], st
 
 
 def plot_linking_status_pie(
-        counts: pd.Series, title: str, ax=None, keep_count:bool=True, slice_labels:bool=True) -> None:
+        counts: pd.Series, title: str, ax=None, keep_count:bool=True, slice_labels:bool=True,
+        dpi: int | None = None, transparent: bool = False) -> None:
+    """
+    Pie chart of `counts`. When drawing its own figure (`ax` is None), `dpi` renders it at that
+    resolution while still displaying it at the usual size in the notebook (right click, save
+    image to get the high resolution version), and `transparent` drops the figure background.
+    """
+    own_figure = ax is None
     plot_kargs = dict(
         kind='pie', title=title, autopct=_percent_and_count(counts.sum(), keep_count=keep_count), ylabel='', ax=ax,
         figsize=None if ax is not None else (6, 6), colors=_link_status_colors(counts.index)
@@ -1003,7 +1049,17 @@ def plot_linking_status_pie(
     if not slice_labels:
         plot_kargs["labels"] = [''] * len(counts)
     ax = counts.plot(**plot_kargs)
-    ax.figure.tight_layout()
+    fig = ax.figure
+    fig.tight_layout()
+    if transparent:
+        fig.patch.set_alpha(0.0)
+        ax.patch.set_alpha(0.0)
+    if own_figure and (dpi is not None or transparent):
+        buffer = io.BytesIO()
+        save_dpi = dpi if dpi is not None else fig.dpi
+        fig.savefig(buffer, format="png", dpi=save_dpi, transparent=transparent)
+        plt.close(fig)
+        display(Image(buffer.getvalue(), width=round(fig.get_figwidth() * fig.dpi)))
 
 def confidence_interval(
         correct_count : int, total_count : int, 
