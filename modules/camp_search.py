@@ -21,8 +21,25 @@ from modules.pipeline.linked_data import AddressProcessingData, BZKFieldName
 DEFAULT_CAMPS_REFERENCE_PATH = Path("reference_data/wikidata_camps_and_ghettos.csv")
 DEFAULT_CAMPS_INDEX_PATH = Path("cache/camp_index.json")
 
+# Geonames no longer recognizes these ids although they are on wikidata (as
+# the geonames id of a camp/ghetto, or of the place one is located in)
 GEONAMES_INVALID_IDS = {
-    "11862441", # Geonames no longer recognizes this id although it is on wikidata
+    "11862441", # Auschwitz I
+    "758724", # Sobibór extermination camp
+    "629534", # Budslaw, the town of the Budsław ghetto
+}
+
+# Geonames ids wikidata gives camps that are those of the town (a populated
+# place, "P.PPL*") the camp was in rather than of the camp itself: kept as the
+# closest geonames id of the camp (see CampMatch.closest_geonames_id), which
+# is linked to its wikidata iri instead.
+GEONAMES_TOWN_IDS = {
+    "3101797", # Chełmno, for the Chełmno extermination camp
+    "2842550", # Sachsenburg, for the Sachsenburg concentration camp
+    "2944727", # Breitenau, for the Breitenau concentration camp
+    "2878087", # Lichtenburg, for the Lichtenburg concentration camp
+    "625431", # Malyy Trostenets, for the Maly Trostenets extermination camp
+    "2903869", # Hinzert, for the Hinzert concentration camp
 }
 
 KZ_REGEX = re.compile(
@@ -55,6 +72,11 @@ class CampMatch:
     # since `iri` already falls back to the wikidata iri when no geonames id
     # is available.
     gnd_iri: Optional[str] = None
+    # Id of the geonames entity closest to this place: that of `iri` when it
+    # is a geonames iri, else the "closest_geonames_id" of the reference
+    # (the place's own geonames id or, failing that, that of the nearest of
+    # its P131 ancestors in wikidata that has one); None when neither is known.
+    closest_geonames_id: Optional[int] = None
 
 
 class CampReferenceMatcher:
@@ -92,6 +114,7 @@ class CampReferenceMatcher:
             key: {
                 "iri": match.iri, "label": match.label, "wikidata_iri": match.wikidata_iri,
                 "tags": sorted(match.tags), "gnd_iri": match.gnd_iri,
+                "closest_geonames_id": match.closest_geonames_id,
             }
             for key, match in self._index.items()
         }
@@ -108,7 +131,8 @@ class CampReferenceMatcher:
         self._index = {
             key: CampMatch(
                 iri=data["iri"], label=data["label"], wikidata_iri=data["wikidata_iri"],
-                tags=frozenset(data["tags"]), gnd_iri=data["gnd_iri"])
+                tags=frozenset(data["tags"]), gnd_iri=data["gnd_iri"],
+                closest_geonames_id=data["closest_geonames_id"])
             for key, data in raw_index.items()
         }
         self._index_keys_by_length()
@@ -159,6 +183,9 @@ class CampReferenceMatcher:
                 geoname_id = geoname_ids.iloc[0]
                 if geoname_id in GEONAMES_INVALID_IDS:
                     self.logger.warning("Ignoring invalid geonames id %s for %s", geoname_id, place_iri)
+                elif geoname_id in GEONAMES_TOWN_IDS:
+                    self.logger.debug(
+                        "Linking %s to its wikidata iri: its geonames id %s is that of its town", place_iri, geoname_id)
                 else:
                     own_geoname[place_iri] = geoname_id
         resolved_geoname = self._propagate_geoname_ids(parent_of, own_geoname)
@@ -167,6 +194,7 @@ class CampReferenceMatcher:
         for place_iri, group in grouped:
             preferred_iri = self._preferred_iri(place_iri, resolved_geoname)
             gnd_iri = self._gnd_iri(group)
+            closest_geonames_id = self._closest_geonames_id(place_iri, group, resolved_geoname)
             tags = frozenset(
                 _HIGHER_CLASS_TAGS[higher_class]
                 for higher_class in group["higherClass"].dropna().unique()
@@ -177,7 +205,9 @@ class CampReferenceMatcher:
             for label in labels["label"]:
                 if label.strip() == "":
                     continue
-                match = CampMatch(iri=preferred_iri, label=label, wikidata_iri=place_iri, tags=tags, gnd_iri=gnd_iri)
+                match = CampMatch(
+                    iri=preferred_iri, label=label, wikidata_iri=place_iri, tags=tags, gnd_iri=gnd_iri,
+                    closest_geonames_id=closest_geonames_id)
                 for key in self._normalized_keys(label):
                     if key in ambiguous_keys:
                         continue
@@ -210,6 +240,12 @@ class CampReferenceMatcher:
 
         self._index_keys_by_length()
         self._save_index()
+        without_closest_geonames_id = sorted({
+            match.wikidata_iri for match in self._index.values() if match.closest_geonames_id is None})
+        if without_closest_geonames_id:
+            self.logger.warning(
+                "%d indexed places have no closest geonames id (see CampMatch.closest_geonames_id): %s",
+                len(without_closest_geonames_id), without_closest_geonames_id)
         self.logger.info(
             "Indexed %d keys for %d places (%d places with a resolved geonames id, %d ambiguous keys dropped), saved to %s",
             len(self._index), len(places), len(resolved_geoname), len(ambiguous_keys), self.index_path)
@@ -274,6 +310,17 @@ class CampReferenceMatcher:
         if geoname_id is not None:
             return f"https://sws.geonames.org/{geoname_id}"
         return place_iri
+
+    @staticmethod
+    def _closest_geonames_id(
+            place_iri: str, group: pd.DataFrame, resolved_geoname: dict[str, str]) -> Optional[int]:
+        """See CampMatch.closest_geonames_id."""
+        geoname_id = resolved_geoname.get(place_iri)
+        if geoname_id is None:
+            closest_ids = group["closest_geonames_id"].dropna()
+            if len(closest_ids) > 0:
+                geoname_id = closest_ids.iloc[0]
+        return int(geoname_id) if geoname_id is not None else None
 
     @staticmethod
     def _gnd_iri(group: pd.DataFrame) -> Optional[str]:

@@ -30,7 +30,9 @@ Output records keep the input schema (same "{prefix}.*" columns) and add new
 "{prefix}.*" columns modelled after open_data/bzkopen_linking_groundtruth.jsonl:
 an overall "{prefix}.iri" for the address plus a "{prefix}.{EntityType}_iri" for
 every entity that was successfully linked, alongside metadata about how that
-link was produced (see LinkedEntityMetadata and apply_outcome_to_row).
+link was produced (see LinkedEntityMetadata and apply_outcome_to_row), and the
+id of the geonames entity closest to each linked iri, "{prefix}.closest_geonames_id"
+and "{prefix}.{EntityType}.closest_geonames_id" (see closest_geonames_id).
 
 The steps are initialized once, in the main process, and addresses are then
 linked in parallel by worker processes, each with its own copy of the steps
@@ -60,11 +62,11 @@ from tqdm.contrib.logging import tqdm_logging_redirect
 
 from modules import abbrev_list_expander
 from modules.address_tagging import tag_address
-from modules.camp_search import DEFAULT_CAMPS_REFERENCE_PATH, CampReferenceMatcher
-from modules.geo_db_search import FUZZY_DISTANCE_1_SEARCH_PHASE, PHONETIC_SEARCH_PHASE, REGIONAL_TERM_IRI_PREFIX, REGIONAL_TERM_MATCHING_METHOD, SEARCHABLE_ENTITY_TYPES, _STOP_WORDS, _compiled_stop_words, GeoDBSearch, TantivySearchIndex, ascii_normalize, geo_db_iri, german_normalize
+from modules.camp_search import DEFAULT_CAMPS_REFERENCE_PATH, CampMatch, CampReferenceMatcher
+from modules.geo_db_search import FUZZY_DISTANCE_1_SEARCH_PHASE, PHONETIC_SEARCH_PHASE, REGIONAL_TERM_IRI_PREFIX, REGIONAL_TERM_MATCHING_METHOD, SEARCHABLE_ENTITY_TYPES, _GEONAMES_IRI_REGEX, _STOP_WORDS, _compiled_stop_words, GeoDBSearch, TantivySearchIndex, ascii_normalize, geo_db_iri, german_normalize, is_regional_term_entity
 from modules.geo_disambiguation import MISSED_WORD_ENTITY_WEIGHT, Disambiguator, deciding_factor, factor_of_label
 from modules.entity_linking_eval_metrics import normalize_iri
-from modules.pipeline.geographical_entity import GeographicalEntityType
+from modules.pipeline.geographical_entity import GeographicalEntity, GeographicalEntityType
 from modules.pipeline.linked_data import AddressProcessingData, AddressSpan, BZKFieldName, LinkedAddress, MatchedEntity, MatchedName, RawEntity
 from modules.regex_patterns import CITY_SOMETHING_REGEX
 
@@ -184,6 +186,20 @@ class DisambiguationStatus:
     NO_CANDIDATES = "NO_CANDIDATES"
     # Linking the address raised an exception (see SearchStatus.EXCEPTION).
     EXCEPTION = "EXCEPTION"
+
+
+def regional_term_disambiguation_status(by_common_parent: bool, possible_links_count: Optional[int]) -> str:
+    """
+    The disambiguation status of an address left unlinked for having been
+    linked to a regional term (see _link_field): still ambiguous when the
+    regional term was the common parent of tied candidates, no candidates
+    when it was the only possible link, and an exception otherwise.
+    """
+    if by_common_parent:
+        return DisambiguationStatus.AMBIGUOUS
+    if possible_links_count == 1:
+        return DisambiguationStatus.NO_CANDIDATES
+    return DisambiguationStatus.EXCEPTION
 
 
 # Disambiguation factors (see geo_disambiguation.DISAMBIGUATION_FACTOR_PRIORITY) that reflect the entity's own type
@@ -654,7 +670,17 @@ class LinkedEntityMetadata:
     of GeoDBSearch + disambiguation, or as a direct camp/pre-linked match.
     """
     entity_type: str
-    iri: str
+    # None when the entity is the common parent of tied candidates (see
+    # Disambiguator._link_to_common_parent) and its classification (see
+    # classification_name) is not of entity_type: the address is still
+    # linked to it (see LinkingOutcome.iri), but not as an entity_type. Also
+    # None when the entity was matched as a regional term without an entity
+    # of its own (see geo_db_search.is_regional_term_entity), whose
+    # synthetic iri is never written.
+    iri: Optional[str]
+    # Id of the geonames entity closest to this one (see
+    # closest_geonames_id), when iri is not None and it is known.
+    closest_geonames_id: Optional[int] = None
     # The original (query) text for this entity, when known.
     raw_text: Optional[str] = None
     # Country name of the matched entity, when known.
@@ -677,6 +703,9 @@ class LinkedEntityMetadata:
 @dataclass(frozen=True)
 class LinkingOutcome:
     iri: Optional[str]
+    # For the common parent of tied candidates (see
+    # Disambiguator._link_to_common_parent), the name of its classification
+    # (see classification_name).
     entity_type: Optional[str]
     tags: tuple[str, ...]
     # Which method was used to search for candidates (see SearchStatus).
@@ -684,6 +713,12 @@ class LinkingOutcome:
     # Outcome of disambiguating those candidates (see DisambiguationStatus).
     disambiguation_status: str
     linked_entities: tuple[LinkedEntityMetadata, ...] = ()
+    # Of the entity the address is linked to (iri), when there is one: its
+    # classification and country, as far as known (see LinkedEntityMetadata),
+    # and the id of the geonames entity closest to it (see closest_geonames_id).
+    classification: Optional[str] = None
+    country: Optional[str] = None
+    closest_geonames_id: Optional[int] = None
     # All candidate IRIs, when disambiguation could not settle on a single one.
     ambiguous_iris: Optional[list[str]] = None
     # Candidate counts for the two steps between search and disambiguation:
@@ -728,40 +763,146 @@ def _matching_metadata(matched_name: MatchedName) -> dict:
     }
 
 
+def closest_geonames_id(iri: str, entity: Optional[GeographicalEntity]) -> Optional[int]:
+    """
+    Id of the geonames entity closest to the entity of `iri`, as the geo
+    duckdb gives it (GeographicalEntity.closest_geonames_id, i.e. its own for
+    a geonames entity, or that of its parent for a wikidata one), or else, for a geonames
+    iri, the id in it; None if neither is known.
+    """
+    if entity is not None and entity.closest_geonames_id is not None:
+        return int(entity.closest_geonames_id)
+    geonames_match = _GEONAMES_IRI_REGEX.match(iri)
+    return int(geonames_match.group(1)) if geonames_match is not None else None
+
+
+def resolve_closest_geonames_id(
+    iri: str, entity: Optional[GeographicalEntity], address_id: str, entity_type: str
+) -> Optional[int]:
+    """closest_geonames_id, logging an error saying why when it is not known."""
+    geonames_id = closest_geonames_id(iri, entity)
+    if geonames_id is None:
+        reason = "it is not in the geo duckdb" if entity is None else "the geo duckdb has none for it"
+        logger.error(
+            "Address %s: could not establish the closest geonames id of the %s entity %s: %s",
+            address_id, entity_type, iri, reason)
+    return geonames_id
+
+
+def resolve_camp_closest_geonames_id(camp_match: CampMatch, address_id: str) -> Optional[int]:
+    """CampMatch.closest_geonames_id, logging an error when it is not known."""
+    if camp_match.closest_geonames_id is None:
+        logger.error(
+            "Address %s: could not establish the closest geonames id of the camp/ghetto %r (%s): the camps "
+            "reference has none for it, neither it nor any of its ancestors in wikidata having a geonames id",
+            address_id, camp_match.label, camp_match.wikidata_iri)
+    return camp_match.closest_geonames_id
+
+
+def _linked_entity_metadata(
+    entity: MatchedEntity, search_candidate_counts: dict[str, int], address_id: str
+) -> LinkedEntityMetadata:
+    linked_entity = entity.linked_to.geographical_name.entity
+    if is_regional_term_entity(linked_entity):
+        # The synthetic entity of a regional term is never linked
+        logger.debug(
+            "Address %s: %s matched as the regional term %s; leaving its iri out",
+            address_id, entity.entity_type.name, linked_entity.iri)
+        iri, geonames_id = None, None
+    else:
+        iri = normalize_iri(linked_entity.iri)
+        geonames_id = resolve_closest_geonames_id(linked_entity.iri, linked_entity, address_id, entity.entity_type.name)
+    return LinkedEntityMetadata(
+        entity_type=entity.entity_type.name,
+        iri=iri,
+        closest_geonames_id=geonames_id,
+        raw_text=entity.raw_text,
+        country=linked_entity.country.country_name if linked_entity.country is not None else None,
+        classification=linked_entity.classification,
+        matching=_matching_metadata(entity.linked_to),
+        disambiguation_scores={criterion: score.score for criterion, score in entity.scores.items()},
+        search_candidate_count=search_candidate_counts.get(entity.entity_type.name),
+    )
+
+
 def _linked_entities_metadata(
-    linked_address: LinkedAddress, search_candidate_counts: dict[str, int]
+    linked_address: LinkedAddress, search_candidate_counts: dict[str, int], address_id: str
 ) -> tuple[LinkedEntityMetadata, ...]:
     return tuple(
-        LinkedEntityMetadata(
-            entity_type=entity.entity_type.name,
-            iri=normalize_iri(entity.linked_to.geographical_name.entity.iri),
-            raw_text=entity.raw_text,
-            country=(
-                entity.linked_to.geographical_name.entity.country.country_name
-                if entity.linked_to.geographical_name.entity.country is not None
-                else None
-            ),
-            classification=entity.linked_to.geographical_name.entity.classification,
-            matching=_matching_metadata(entity.linked_to),
-            disambiguation_scores={criterion: score.score for criterion, score in entity.scores.items()},
-            search_candidate_count=search_candidate_counts.get(entity.entity_type.name),
-        )
+        _linked_entity_metadata(entity, search_candidate_counts, address_id)
         for entity in linked_address.entities
     )
 
 
-def _unsearched_entity_metadata(entity_type: str, iri: str, geo_db_searcher: GeoDBSearch) -> LinkedEntityMetadata:
+def _unsearched_entity_metadata(
+    entity_type: str, iri: str, geo_db_searcher: GeoDBSearch, address_id: str,
+    camp_match: Optional[CampMatch] = None,
+) -> LinkedEntityMetadata:
     """
     Metadata of an entity linked without searching for it (pre-linked during
     parsing, or a camp/ghetto match), with its country and classification
-    looked up in the geo duckdb, when there.
+    looked up in the geo duckdb, when there. The closest geonames id of a
+    camp/ghetto comes from the camps reference instead.
     """
     entity = geo_db_searcher.entity_by_iri(iri)
+    country = entity.country.country_name if entity is not None and entity.country is not None else None
+    if camp_match is not None:
+        geonames_id = resolve_camp_closest_geonames_id(camp_match, address_id)
+        if country is None and geonames_id is not None:
+            country = resolve_camp_country(camp_match, geonames_id, geo_db_searcher, address_id)
+    else:
+        geonames_id = resolve_closest_geonames_id(iri, entity, address_id, entity_type)
     return LinkedEntityMetadata(
         entity_type=entity_type,
         iri=iri,
-        country=entity.country.country_name if entity is not None and entity.country is not None else None,
+        closest_geonames_id=geonames_id,
+        country=country,
         classification=entity.classification if entity is not None else None,
+    )
+
+
+# The country of the geonames entity of each closest geonames id of a
+# camp/ghetto looked up so far (see camp_country): kept in memory, there being
+# at most as many as there are camps and ghettos in the reference.
+_camp_country_cache: dict[int, Optional[str]] = {}
+
+
+def camp_country(geonames_id: int, geo_db_searcher: GeoDBSearch) -> Optional[str]:
+    """
+    The country of a camp/ghetto that is not itself in the geo duckdb (e.g.
+    linked to its wikidata iri): that of the geonames entity closest to it
+    (see CampMatch.closest_geonames_id) in the geo duckdb, cached in memory
+    (see _camp_country_cache); None if it is not there or has no country.
+    """
+    if geonames_id not in _camp_country_cache:
+        iri = f"https://sws.geonames.org/{geonames_id}"
+        # the connection is not safe to use from several threads at once,
+        # its uses during linking going through this lock (see GeoDBSearch._retrieve_pre_linked)
+        with geo_db_searcher._pre_linked_lock:
+            descriptions = describe_entities(geo_db_searcher.connection, [iri])
+        _camp_country_cache[geonames_id] = descriptions[iri].country
+    return _camp_country_cache[geonames_id]
+
+
+def resolve_camp_country(
+    camp_match: CampMatch, geonames_id: int, geo_db_searcher: GeoDBSearch, address_id: str
+) -> Optional[str]:
+    """camp_country, logging a warning when it is not known."""
+    country = camp_country(geonames_id, geo_db_searcher)
+    if country is None:
+        logger.warning(
+            "Address %s: could not establish the country of the camp/ghetto %r (%s): it is not in the geo "
+            "duckdb, and its closest geonames entity %s either is not or has no country",
+            address_id, camp_match.label, camp_match.wikidata_iri, geonames_id)
+    return country
+
+
+def _linked_entity_fields(metadata: LinkedEntityMetadata) -> dict:
+    """The fields of a LinkingOutcome about the entity it is linked to, from that entity's metadata."""
+    return dict(
+        classification=metadata.classification,
+        country=metadata.country,
+        closest_geonames_id=metadata.closest_geonames_id,
     )
 
 
@@ -841,11 +982,13 @@ def _link_field(
         logger.debug(
             "Address %s: parsing already linked the finest entity (%s) to %s; skipping search",
             address.id, entity_type, iri)
+        linked_entity = _unsearched_entity_metadata(entity_type, iri, geo_db_searcher, address.id)
         return LinkingOutcome(
             iri=iri, entity_type=entity_type, tags=(),
             search_status=SearchStatus.PRE_LINKED_DURING_PARSING,
             disambiguation_status=DisambiguationStatus.NOT_APPLICABLE,
-            linked_entities=(_unsearched_entity_metadata(entity_type, iri, geo_db_searcher),),
+            linked_entities=(linked_entity,),
+            **_linked_entity_fields(linked_entity),
             total_time=_elapsed()
         ), address
 
@@ -856,10 +999,9 @@ def _link_field(
         logger.debug(
             "Address %s: nothing resembling a place name is left after stripping the tagged terms, "
             "filler words and punctuation; treating it as not a location", address.id)
-        reasons = sorted(address_tags - {"location_unspecified"})
         return LinkingOutcome(
             iri=None, entity_type=None, tags=("unresolved", *sorted(address_tags)),
-            search_status=f"{SearchStatus.NO_LOCATION} ({', '.join(reasons)})" if reasons else SearchStatus.NO_LOCATION,
+            search_status=SearchStatus.NO_LOCATION,
             disambiguation_status=DisambiguationStatus.NOT_APPLICABLE,
             total_time=_elapsed()
         ), address
@@ -887,11 +1029,14 @@ def _link_field(
                 address.id, camp_match.label, camp_match.iri, camp_match.wikidata_iri, sorted(camp_match.tags))
         camp_tags.update(extra_tags)
         camp_tags = tuple(sorted(camp_tags))
+        linked_entity = _unsearched_entity_metadata(
+            "Camp", camp_match.iri, geo_db_searcher, address.id, camp_match=camp_match)
         return LinkingOutcome(
             iri=camp_match.iri, entity_type="Camp", tags=camp_tags,
             search_status=f"{SearchStatus.CAMP_REFERENCE}",
             disambiguation_status=DisambiguationStatus.NOT_APPLICABLE,
-            linked_entities=(_unsearched_entity_metadata("Camp", camp_match.iri, geo_db_searcher),),
+            linked_entities=(linked_entity,),
+            **_linked_entity_fields(linked_entity),
             total_time=_elapsed()
         ), address
     
@@ -929,9 +1074,9 @@ def _link_field(
 
     if address.linked_to is not None:
         linked_address = address.linked_to
-        linked_entities = _linked_entities_metadata(linked_address, search_candidate_counts)
+        linked_entities = _linked_entities_metadata(linked_address, search_candidate_counts, address.id)
         finest_type = linked_address.finest_grain_entity.entity_type.name
-        finest_iri = next(m.iri for m in linked_entities if m.entity_type == finest_type)
+        finest_entity = next(m for m in linked_entities if m.entity_type == finest_type)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "Address %s: linked to %s out of %d possible link(s)",
@@ -939,6 +1084,20 @@ def _link_field(
         decided_by = _deciding_factor(address, disambiguator)
         disambiguation_status = _resolved_disambiguation_status(decided_by)
         ambiguous_iris = None
+        tags = extra_tags
+        regional_term_entity = linked_address.finest_grain_entity.linked_to.geographical_name.entity
+        linked_to_regional_term = is_regional_term_entity(regional_term_entity)
+        if linked_to_regional_term:
+            # Never expected: Disambiguator prunes such candidates (see
+            # Disambiguator._prune_reason). Its iri is left out of
+            # linked_entities (see _linked_entity_metadata), and so the
+            # address is left unlinked, with no entity type.
+            disambiguation_status = regional_term_disambiguation_status(
+                address.linked_to_common_parent, possible_links_count)
+            logger.error(
+                "Address %s: linked to the regional term %s, which cannot be linked; leaving the address unlinked (%s)",
+                address.id, regional_term_entity.iri, disambiguation_status)
+            tags = ("unresolved", *extra_tags)
         search_status_match = linked_address.finest_grain_entity.linked_to
         reference_match = linked_address.reference_entity.linked_to
         if address.linked_to_common_parent:
@@ -950,13 +1109,29 @@ def _link_field(
             ]
             search_status_match = address.likely_links[0].finest_grain_entity.linked_to
             reference_match = address.likely_links[0].reference_entity.linked_to
+            # The common parent is typed by its classification rather than by
+            # the entity type Disambiguator._link_to_common_parent picked for
+            # it out of its possible ones, which it is not linked as unless
+            # the two agree.
+            common_parent_type = classification_name(finest_entity.classification)
+            if common_parent_type != finest_type:
+                logger.debug(
+                    "Address %s: common parent %s is classified as %s (%s), not as the %s it was linked as; "
+                    "leaving it out of the %s iri",
+                    address.id, finest_entity.iri, common_parent_type, finest_entity.classification,
+                    finest_type, finest_type)
+                linked_entities = tuple(
+                    replace(metadata, iri=None, closest_geonames_id=None) if metadata is finest_entity else metadata
+                    for metadata in linked_entities)
+            finest_type = common_parent_type
         return LinkingOutcome(
-            iri=finest_iri,
-            entity_type=finest_type,
-            tags=extra_tags,
+            iri=finest_entity.iri,
+            entity_type=None if linked_to_regional_term else finest_type,
+            tags=tags,
             search_status=_geo_db_search_status(search_status_match),
             disambiguation_status=disambiguation_status,
             linked_entities=linked_entities,
+            **_linked_entity_fields(finest_entity),
             ambiguous_iris=ambiguous_iris,
             possible_links_count=possible_links_count,
             likely_links_count=likely_links_count,
@@ -984,7 +1159,7 @@ def _link_field(
             tags=("unresolved", *extra_tags),
             search_status=_geo_db_search_status(first_candidate.finest_grain_entity.linked_to),
             disambiguation_status=DisambiguationStatus.AMBIGUOUS,
-            linked_entities=_linked_entities_metadata(first_candidate, search_candidate_counts),
+            linked_entities=_linked_entities_metadata(first_candidate, search_candidate_counts, address.id),
             ambiguous_iris=ambiguous_iris,
             possible_links_count=possible_links_count,
             likely_links_count=likely_links_count,
@@ -1024,10 +1199,9 @@ def apply_outcome_to_row(row: dict, prefix: str, outcome: LinkingOutcome) -> dic
         # common parent of tied candidates, see Disambiguator._link_to_common_parent),
         # which address_stats reads; written even when unknown, so that it
         # can tell rows of older versions, which lack them.
-        linked_entity = next(
-            (metadata for metadata in outcome.linked_entities if metadata.iri == outcome.iri), None)
-        updates[f"{prefix}.classification"] = linked_entity.classification if linked_entity is not None else None
-        updates[f"{prefix}.country"] = linked_entity.country if linked_entity is not None else None
+        updates[f"{prefix}.classification"] = outcome.classification
+        updates[f"{prefix}.country"] = outcome.country
+        updates[f"{prefix}.closest_geonames_id"] = outcome.closest_geonames_id
     if outcome.ambiguous_iris is not None:
         updates[f"{prefix}.ambiguous_iris"] = outcome.ambiguous_iris
     if outcome.possible_links_count is not None:
@@ -1045,6 +1219,12 @@ def apply_outcome_to_row(row: dict, prefix: str, outcome: LinkingOutcome) -> dic
     for entity_metadata in outcome.linked_entities:
         entity_prefix = f"{prefix}.{entity_metadata.entity_type}"
         updates[f"{entity_prefix}.iri"] = entity_metadata.iri
+        if entity_metadata.iri is not None:
+            updates[f"{entity_prefix}.closest_geonames_id"] = entity_metadata.closest_geonames_id
+        else:
+            # that of an earlier entity of the same type (e.g. two AboveCity),
+            # whose iri this one's just replaced
+            updates.pop(f"{entity_prefix}.closest_geonames_id", None)
         if entity_metadata.country is not None:
             updates[f"{entity_prefix}.country"] = entity_metadata.country
         if entity_metadata.classification is not None:
@@ -1636,9 +1816,9 @@ class AddressStats:
         ]
         lines = [
             f"Observed addresses: {self.observed_addresses:,}",
-            f"Linked addresses: {linked:,} (percentage of the entity type and country tables)",
+            f"Linked addresses: {linked:,} (total for the percentage of the entity type and country tables)",
             f"Linked, but not to the finest parsed entity: {coarser:,}"
-            + (f" ({coarser / linked:.1%} of linked; percentage of the last two tables)" if linked else ""),
+            + (f" ({coarser / linked:.1%} of linked; total for the percentage of the last two tables)" if linked else ""),
             "",
         ]
         for i in range(0, len(tables), 2):

@@ -978,7 +978,9 @@ def _regional_terms_from_entries(entries : dict[str, dict], geo_data : dict) -> 
                     sum(p.longitude for p in largest_cluster) / len(largest_cluster)),
                 population=None,
                 geonames_id=None,
-                closest_geonames_id=None,
+                # that of the country it lies in, the closest geonames entity
+                # known to contain it, unless it spans several
+                closest_geonames_id=country_data[countries[0]].geonames_id if len(countries) == 1 else None,
                 country=country_data[countries[0]],
                 alternate_iso_country_codes=tuple(countries[1:]),
                 admin_codes=GeonamesAdminCodes(None, None, None, None, None),
