@@ -364,6 +364,8 @@ class CampReference(NamedTuple):
     classification: Optional[str]
     higher_classification: Optional[str]
     closest_geonames_id: Optional[int]
+    latitude: Optional[float]
+    longitude: Optional[float]
 
     @property
     def classification_display(self) -> Optional[str]:
@@ -377,11 +379,15 @@ def load_camps_reference(path: Path) -> dict[str, CampReference]:
         labels = dict(zip(group["labelLang"], group["label"]))
         label = next((labels[lang] for lang in CAMP_LABEL_LANGUAGES if lang in labels), group["label"].iloc[0])
         closest_ids = group["closest_geonames_id"].dropna()
+        # the coordinates of the camp itself in wikidata; one pair per camp
+        coordinates = group[["latitude", "longitude"]].dropna()
         camps[normalize_iri(place)] = CampReference(
             label=label,
             classification=_clean_optional_str(group["class"].iloc[0]),
             higher_classification=_clean_optional_str(group["higherClass"].iloc[0]),
             closest_geonames_id=int(closest_ids.iloc[0]) if len(closest_ids) > 0 else None,
+            latitude=float(coordinates["latitude"].iloc[0]) if len(coordinates) > 0 else None,
+            longitude=float(coordinates["longitude"].iloc[0]) if len(coordinates) > 0 else None,
         )
     return camps
 
@@ -582,8 +588,15 @@ def geo_data_row(
         row[f"admin{level}_code"] = branch_key.rsplit("|", 1)[1] if branch_key is not None else None
         row[f"admin{level}_url"] = geonames_url(division and division["geonames_id"])
         row[f"admin{level}_name"] = division and division["name"]
-    for column in ("latitude", "longitude"):
-        row[column] = _first_known(entity and entity[column], closest_entity and closest_entity[column])
+    # taken as a pair, so that a camp missing from the geo duckdb gets its own
+    # coordinates rather than those of its closest geonames entity (its town)
+    coordinate_sources = (
+        entity and (entity["latitude"], entity["longitude"]),
+        camp and (camp.latitude, camp.longitude),
+        closest_entity and (closest_entity["latitude"], closest_entity["longitude"]),
+    )
+    row["latitude"], row["longitude"] = next(
+        (coordinates for coordinates in coordinate_sources if coordinates and None not in coordinates), (None, None))
     row["population"] = entity and entity["population"]
     if not is_wikidata and row["population"] is None:
         row["population"] = closest_entity and closest_entity["population"]
