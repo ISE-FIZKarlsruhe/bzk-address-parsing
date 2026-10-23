@@ -10,10 +10,11 @@ normally. "location_unspecified" is only added when, once every recognized
 non-location word is stripped out, nothing recognizable as a place name is
 left.
 
-"concentration_camp" and "ghetto" are only tagged here for generic, unnamed
-mentions (e.g. bare "KZ"); when a specific camp/ghetto is named (e.g. "KZ
-Auschwitz"), modules.camp_search.CampReferenceMatcher resolves it and tags it
-instead, using wikidata's own classification of the matched place.
+"concentration_camp" and "ghetto" are tagged whenever their term is mentioned,
+named camp/ghetto or not (e.g. both bare "KZ" and "KZ Auschwitz"); only the
+former is also "location_unspecified". The tags are what lets
+modules.camp_search.CampReferenceMatcher match a named camp/ghetto by the
+place name alone; once it does, the tag of the matched place replaces both.
 """
 
 import re
@@ -62,12 +63,26 @@ _THEMATIC_PATTERNS: dict[str, re.Pattern] = {
     "displaced_persons_camp": DISPLACED_PERSONS_CAMP_PATTERN,
 }
 
-# Tags whose presence additionally requires that no place name is named
-# alongside the generic term; see CONCENTRATION_CAMP_TERM_PATTERN docstring.
-_GENERIC_ONLY_PATTERNS: dict[str, re.Pattern] = {
+# The terms naming a concentration camp or ghetto, tagged like the thematic
+# ones; kept apart for is_camp_terms_only.
+CAMP_TERM_PATTERNS: dict[str, re.Pattern] = {
     "concentration_camp": CONCENTRATION_CAMP_TERM_PATTERN,
     "ghetto": GHETTO_TERM_PATTERN,
 }
+
+
+def is_camp_terms_only(text: Optional[str]) -> bool:
+    """
+    Whether `text` is made up of nothing but concentration camp/ghetto terms
+    and punctuation (e.g. "Ghetto" in "Warschau/Ghetto"), so names no place
+    of its own to search for.
+    """
+    if not isinstance(text, str) or not any(pattern.search(text) for pattern in CAMP_TERM_PATTERNS.values()):
+        return False
+    remaining = text
+    for pattern in CAMP_TERM_PATTERNS.values():
+        remaining = pattern.sub(" ", remaining)
+    return _PUNCTUATION_PATTERN.sub(" ", remaining).strip() == ""
 
 
 def tag_address(text: Optional[str]) -> frozenset[str]:
@@ -84,13 +99,9 @@ def tag_address(text: Optional[str]) -> frozenset[str]:
     # some terms are themselves made of punctuation-joined letters (e.g.
     # "K.Z."): collapsing punctuation first would split them apart and make
     # the term's own pattern fail to match what is left over.
-    for tag, pattern in _THEMATIC_PATTERNS.items():
+    for tag, pattern in (*_THEMATIC_PATTERNS.items(), *CAMP_TERM_PATTERNS.items()):
         if pattern.search(text):
             tags.add(tag)
-        remaining = pattern.sub(" ", remaining)
-
-    present_generic_tags = [tag for tag, pattern in _GENERIC_ONLY_PATTERNS.items() if pattern.search(text)]
-    for pattern in _GENERIC_ONLY_PATTERNS.values():
         remaining = pattern.sub(" ", remaining)
 
     remaining = _FILLER_WORD_PATTERN.sub(" ", remaining)
@@ -98,7 +109,4 @@ def tag_address(text: Optional[str]) -> frozenset[str]:
 
     if remaining.strip() == "":
         tags.add("location_unspecified")
-        # Only tagged as generic once every other term/filler/punctuation is
-        # accounted for and nothing resembling a place name is left.
-        tags.update(present_generic_tags)
     return frozenset(tags)

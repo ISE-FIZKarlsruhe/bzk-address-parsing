@@ -2077,9 +2077,14 @@ class DisambiguationErrorExplainer:
         display(Markdown("\n".join(lines)))
 
     def _camp_reference_keys_for(self, iri: str) -> dict[str, "CampMatch"]:
-        """Every key of the camp/ghetto reference index that resolves to `iri` (geonames or wikidata)."""
+        """
+        Every key of the camp/ghetto reference index that resolves to `iri`
+        (geonames or wikidata), as a concentration camp or as a ghetto.
+        """
         return {
-            key: match for key, match in self.camp_matcher._index.items()
+            key: match
+            for key, matches in self.camp_matcher._index.items()
+            for match in matches.values()
             if normalize_iri(match.iri) == iri or normalize_iri(match.wikidata_iri) == iri
         }
 

@@ -21,7 +21,7 @@ For each address field, the pipeline:
    against the reference list of concentration camps and ghettos from
    wikidata, via camp_search.CampReferenceMatcher.
 2. If no match, tags the value with the thematic categories it mentions (e.g.
-   deportation, a generic/unnamed camp or ghetto, ...) via
+   deportation, a camp or ghetto, ...) via
    address_tagging.tag_address, and stops there if that leaves no place name.
 3. If a place name remains, tries matching against GeoDBSearch.
 4. Applies the disambiguation described in geo_disambiguation.
@@ -61,7 +61,7 @@ import pandas as pd
 from tqdm.contrib.logging import tqdm_logging_redirect
 
 from modules import abbrev_list_expander
-from modules.address_tagging import tag_address
+from modules.address_tagging import CAMP_TERM_PATTERNS, is_camp_terms_only, tag_address
 from modules.camp_search import DEFAULT_CAMPS_REFERENCE_PATH, CampMatch, CampReferenceMatcher
 from modules.geo_db_search import FUZZY_DISTANCE_1_SEARCH_PHASE, PHONETIC_SEARCH_PHASE, REGIONAL_TERM_IRI_PREFIX, REGIONAL_TERM_MATCHING_METHOD, SEARCHABLE_ENTITY_TYPES, _GEONAMES_IRI_REGEX, _STOP_WORDS, _compiled_stop_words, GeoDBSearch, TantivySearchIndex, ascii_normalize, geo_db_iri, german_normalize, is_regional_term_entity
 from modules.geo_disambiguation import MISSED_WORD_ENTITY_WEIGHT, Disambiguator, deciding_factor, factor_of_label
@@ -625,15 +625,28 @@ def _build_entities(
     entity_texts: dict[str, Optional[str]], above_city_text: Optional[str], pre_linked_iris: dict[str, str],
     missed_words: list[tuple[str, AddressSpan]] = (), raw_address: Optional[str] = None,
 ) -> list[RawEntity]:
+    # A text made up only of camp/ghetto terms (e.g. "Ghetto" in
+    # "Warschau/Ghetto") names no place to search for; it is only a signal
+    # for camp matching, which reads it from the raw address (see tag_address).
+    def is_searchable(text: Optional[str]) -> bool:
+        if not text:
+            return False
+        if is_camp_terms_only(text):
+            logger.debug("Dropped entity text %r: only camp/ghetto terms", text)
+            return False
+        return True
+
+    # AboveCity is added separately below, once checked against the typed
+    # entities, although entity_texts carries it too.
     entities = [
         RawEntity.with_parsed(
             entity_type=GeographicalEntityType[entity_type], raw_text=text,
             pre_linked_iri=pre_linked_iris.get(entity_type) or _abbreviation_iri(text)
         )
         for entity_type, text in entity_texts.items()
-        if text
+        if entity_type != GeographicalEntityType.AboveCity.name and is_searchable(text)
     ]
-    if above_city_text:
+    if is_searchable(above_city_text):
         # AboveCity (e.g. "Danzig" in "Putzig (Danzig)") names a broader place
         # around the target, without parsing knowing which entity type above
         # City it actually is; GeoDBSearch expands it into a disjunction over
@@ -657,6 +670,8 @@ def _build_entities(
         # a broader place around it; see _missed_words. Only trusted for
         # two-word addresses (ignoring stop words): City plus the missed word.
         for text, span in missed_words:
+            if not is_searchable(text):
+                continue
             entities.append(RawEntity.with_parsed(
                 entity_type=GeographicalEntityType.AboveCity, raw_text=text, span=span, is_missed_word=True,
                 pre_linked_iri=_abbreviation_iri(text)))
@@ -1020,14 +1035,15 @@ def _link_field(
             "Address %s: matched camp/ghetto %r -> %s (wikidata %s, tags %s); skipping search",
             address.id, camp_match.label, camp_match.iri, camp_match.wikidata_iri, sorted(camp_match.tags))
         camp_tags = set(camp_match.tags)
-        if not camp_tags & {"concentration_camp", "ghetto"}:
-            # Sanity check: every indexed camp/ghetto carries one of these
-            # (see camp_search._HIGHER_CLASS_TAGS).
+        if len(camp_tags & CAMP_TERM_PATTERNS.keys()) != 1:
+            # Sanity check: every match carries exactly one of these, that of
+            # the place as it was matched (see CampReferenceMatcher._lookup).
             logger.warning(
-                "Address %s: camp/ghetto match %r -> %s (wikidata %s) has neither a "
-                "concentration_camp nor a ghetto tag (tags %s)",
+                "Address %s: camp/ghetto match %r -> %s (wikidata %s) does not have exactly one "
+                "concentration_camp or ghetto tag (tags %s)",
                 address.id, camp_match.label, camp_match.iri, camp_match.wikidata_iri, sorted(camp_match.tags))
-        camp_tags.update(extra_tags)
+        # the terms the address mentions are superseded by the match's own tag
+        camp_tags.update(tag for tag in extra_tags if tag not in CAMP_TERM_PATTERNS)
         camp_tags = tuple(sorted(camp_tags))
         linked_entity = _unsearched_entity_metadata(
             "Camp", camp_match.iri, geo_db_searcher, address.id, camp_match=camp_match)
