@@ -28,6 +28,7 @@ import unicodedata
 import re
 import string
 import os
+import shutil
 import editdistpy
 import sys
 import dataclasses
@@ -169,6 +170,25 @@ SELECT *
 FROM geo_db.geographical_names_with_entities
 WHERE {_NAME_LANGUAGE_FILTER} AND len(entity.possible_entity_types) > 0 AND {_INDEX_EXCLUDED_ENTITIES_FILTER}
 """
+
+# The names to index, with the rows of a same (NFC normalized) name next to
+# each other, so that the index can be populated one name at a time, streaming
+# the rows (see TantivySearchIndex.populate_index): collecting the ~11M rows in
+# memory to group them takes more than 50 GiB. duckdb's nfc_normalize agrees
+# with unicodedata's NFC on every name of the geo database.
+POP_LANGUAGE_FILTERED_NAMES_BY_NAME_SELECT = f"""
+SELECT * FROM ({POP_LANGUAGE_FILTERED_NAMES_SELECT})
+ORDER BY nfc_normalize(name)
+"""
+
+# duckdb settings while populating the search index: the sort of the names to
+# index spills to disk past the memory limit, rather than duckdb's default
+# limit (80% of the RAM) competing with the rest of the process for memory
+POPULATE_INDEX_DUCKDB_SETTINGS = {
+    "memory_limit": "'4GB'",
+    "temp_directory": "'.geo_db_search_index/duckdb_tmp'",
+    "preserve_insertion_order": "false",
+}
 
 OTHER_LANGUAGE_FILTERED_NAMES_SELECT = f"""
 SELECT *
@@ -1085,6 +1105,9 @@ class GeoSearchIndex(ABC):
 
 class TantivySearchIndex(GeoSearchIndex):
     index_descriptor = "tantivy"
+    # Written in the index directory once population completes: a directory
+    # without it was left by an interrupted population, and is rebuilt
+    _POPULATED_MARKER = ".populated"
     logger = ENTITY_LINKING_LOGGER.getChild("TantivySearchIndex")
 
     # Reference words used to calibrate, from the index's own word statistics,
@@ -1106,9 +1129,8 @@ class TantivySearchIndex(GeoSearchIndex):
             read_threads = (max(1, getattr(os, "process_cpu_count", lambda : None)() or os.cpu_count() or 8) * 3) // 2
         self.logger.info("Initialized TantivySearchIndex object with %d read threads", read_threads)
         self.index_path = Path(index_path)
-        self.already_exists = self.index_path.exists()
-        if not self.already_exists:
-            self.index_path.mkdir(parents=True)
+        self.already_exists = (self.index_path / self._POPULATED_MARKER).exists()
+        self.index_path.mkdir(parents=True, exist_ok=True)
         self.read_threads = read_threads
         self.write_threads = write_threads
         # set by GeoDBSearch.initialize (see build_regional_terms)
@@ -1148,19 +1170,26 @@ class TantivySearchIndex(GeoSearchIndex):
         self._open_index()
 
     def populate_index(self, row_retriever : Iterable[dict], skip_if_exists=True):
+        """
+        Populates the index with a document per (NFC normalized) name, mapping
+        it to every entity known under that name. The rows of a same name must
+        come next to each other from row_retriever (see
+        POP_LANGUAGE_FILTERED_NAMES_BY_NAME_SELECT), so that the rows are
+        streamed into the index a name at a time rather than all held in memory.
+        """
         if skip_if_exists and self.already_exists:
             self.logger.info("Index already exists at %s; skipping population", self.index_path)
             self.index.reload()
         else:
+            self._clear_index_directory()
             self.logger.info("Populating index at %s", self.index_path)
-            # Group all entities sharing the same (NFC normalized) name together, so that
-            # a single document maps a name to every entity known under that name.
-            entities_by_name : dict[str, list[dict]] = defaultdict(list)
-            for row in row_retriever:
-                nfc_name = unicodedata.normalize("NFC", row["name"])
-                entities_by_name[nfc_name].append(row)
+            written_names = 0
             with self.index.writer(num_threads=self.write_threads) as writer:
-                for nfc_name, rows in tqdm(entities_by_name.items(), desc="Writing search index"):
+                rows_by_name = itertools.groupby(
+                    row_retriever, key=lambda row : unicodedata.normalize("NFC", row["name"]))
+                for nfc_name, rows in rows_by_name:
+                    rows = list(rows)
+                    written_names += 1
                     doc = tantivy.Document()
                     doc.add_text("nfc_name", nfc_name)
                     search_keys = set(normalized_search_strings(nfc_name))
@@ -1192,11 +1221,39 @@ class TantivySearchIndex(GeoSearchIndex):
                                 doc.add_text(f"admin{admin_level}_code", admin_code)
                     writer.add_document(doc)
             self.index.reload()
-            self.logger.info("Finished writing %d name documents to the index", len(entities_by_name))
+            (self.index_path / self._POPULATED_MARKER).touch()
+            self.already_exists = True
+            self.logger.info("Finished writing %d name documents to the index", written_names)
         self.partial_match_idf_threshold = self._compute_partial_match_idf_threshold()
         self.logger.info(
             "Partial word match IDF threshold set to %.4f (from reference words %s)",
             self.partial_match_idf_threshold, self._PARTIAL_MATCH_IDF_REFERENCE_WORDS)
+
+    def _clear_index_directory(self):
+        """
+        Empties the index directory before populating it, so that no document
+        of a previous population (completed or interrupted: the tantivy writer
+        commits its documents even when interrupted by an exception) is left in
+        the index, and reopens the index.
+        """
+        contents = list(self.index_path.iterdir())
+        meta_path = self.index_path / "meta.json"
+        if not meta_path.exists():
+            if not contents:
+                return
+            raise RuntimeError(
+                f"Refusing to clear {self.index_path} before populating the index: it is not empty "
+                "and holds no tantivy index (no meta.json)")
+        with meta_path.open("r", encoding="utf-8") as f:
+            if not json.load(f).get("segments"):
+                # an index without any document (e.g. just created, or left
+                # by a population killed before its commit)
+                return
+        self.logger.warning(
+            "Clearing the index directory %s (%d files) before populating the index", self.index_path, len(contents))
+        shutil.rmtree(self.index_path)
+        self.index_path.mkdir(parents=True)
+        self._open_index()
 
     def create_schema(self):
         schema_builder = tantivy.SchemaBuilder()
@@ -1854,7 +1911,16 @@ class GeoDBSearch(LinkingStep):
                     yield row
                 pbar.update(len(batch))
             pbar.close()
-        self.search_index.populate_index(row_retriever(POP_LANGUAGE_FILTERED_NAMES_SELECT), skip_if_exists=True)
+        for name, value in POPULATE_INDEX_DUCKDB_SETTINGS.items():
+            self.connection.execute(f"SET {name} = {value}")
+        try:
+            self.search_index.populate_index(
+                row_retriever(POP_LANGUAGE_FILTERED_NAMES_BY_NAME_SELECT), skip_if_exists=True)
+        finally:
+            for name in POPULATE_INDEX_DUCKDB_SETTINGS:
+                # duckdb cannot switch its temporary directory once it was used
+                if name != "temp_directory":
+                    self.connection.execute(f"RESET {name}")
         self._load_pre_linked_cache()
         self.regional_terms = self._load_or_build_regional_terms()
         self.neighboring_countries = {
